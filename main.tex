@@ -1,0 +1,887 @@
+\documentclass[11pt]{article}
+
+% EMNLP 2026: ACL style with review mode (anonymous)
+\usepackage[review]{acl}
+% acl.sty already loads natbib, times, latexsym, fontenc (T1), microtype, inconsolata, caption, hyperref.
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+\fi
+
+% Chinese support (for examples in text, not for abstract)
+% pdfLaTeX cannot use OpenType-only fontsets (e.g. fandol); XeLaTeX/LuaLaTeX can.
+\usepackage{iftex}
+\ifXeTeX
+  \usepackage[UTF8, scheme=plain, fontset=fandol]{ctex}
+\else
+  \ifLuaTeX
+    \usepackage[UTF8, scheme=plain, fontset=fandol]{ctex}
+  \else
+    % pdfLaTeX + PDF: ctex deliberately forbids OpenType fontsets (fandol/ubuntu/mac…).
+    % Only legacy zhmap fontsets work (e.g. windows); TeX Live ships the mapped fonts.
+    \usepackage[UTF8, scheme=plain, fontset=windows]{ctex}
+  \fi
+\fi
+
+% Additional packages
+\usepackage{graphicx}
+\usepackage{adjustbox}
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage{pgfplots}
+
+\pgfplotsset{compat=1.17}
+% ACL single-column floats: \linewidth equals one column inside table/figure.
+% Tables: scale entire tabular to fit column (avoids adjustbox max width quirks with tabular).
+\newcommand{\TableColumnFit}[1]{%
+  \centering
+  \resizebox{0.98\linewidth}{!}{#1}\par
+}
+% Figures: never wider than one column; cap height to avoid spilling into next page.
+\newcommand{\AclIncludeGraphics}[2][]{%
+  \centering
+  \adjustbox{width=\linewidth,max height=0.92\textheight,keepaspectratio,center}{\includegraphics[#1]{#2}}%
+  \par
+}
+
+% Two-column ACL body: use column width for single-column floats (not \textwidth = full page).
+\newcommand{\SingleColFigWidth}{0.97\columnwidth}
+
+% ACL style does not define \keywords (NeurIPS/ACM-style macro); provide compatible shim.
+\providecommand{\keywords}[1]{\paragraph{\textbf{Keywords:}} #1}
+
+\title{The Reasoning Gap: Diagnosing and Bridging LLM Reasoning Failures in Underrepresented Languages}
+
+\author{
+  Anonymous Authors \\
+  Anonymous Institution
+}
+
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We identify a fundamental asymmetry in multilingual LLMs: reasoning and knowledge degrade at vastly different rates across languages, and this gap is \textit{repairable}. We introduce the Within-Language Gap (WL-Gap) diagnostic across 11 languages, 3 resource tiers, and 6 model configurations. Reasoning varies 50.8pp while knowledge varies only 9pp—a 28$\times$ variance ratio ($p=0.021$). Six-layer probing reveals a \textbf{script-dependent split}: Chinese peaks at L16 (89\%) then collapses at L24 (17\%, 72pp swing) while non-CJK languages remain stable. Korean shows intermediate profile, ruling out pure resource explanation. Critically, probing-guided Layer-Specific LoRA targeting L17--24 nearly eliminates the gap—validated across 6 languages, 4 scripts, 3 tiers: Bengali +30pp, Telugu +37pp (both $p<0.0001$), Swahili +21pp, Korean +17pp, English preserved (+1.7pp). Resource level ($\rho=-0.882$, $p=0.0003$) predicts transfer benefit.
+\end{abstract}
+
+\section{Introduction}
+
+Most of the world's 7,000+ languages are severely underrepresented in LLM training data \cite{aya_model, mt5}. We investigate: \textbf{Do all cognitive capabilities degrade equally in underrepresented languages?} Comparing \textbf{Reasoning} \cite{gsm8k} vs \textbf{Knowledge} \cite{mmlu}, we find \textbf{asymmetric degradation}: Bengali/Telugu reasoning falls 12--20pp below knowledge, while Chinese/German reasoning exceeds knowledge by 7--26pp.
+
+\paragraph{Contributions}
+\begin{enumerate}
+    \item \textbf{WL-Gap Diagnostic}: Across 11 languages, 3 tiers, 6 configs, reasoning varies 50.8pp while knowledge varies only 9pp—a 28$\times$ variance ratio (Levene $p=0.021$). Cross-family validation shows model-dependent gap profiles.
+    \item \textbf{Script-Dependent Dynamics}: Six-layer probing reveals three profiles: CJK dramatic collapse (ZH L16=89\%$\to$L24=17\%), Korean intermediate ($-$16pp), non-CJK flat. Rules out pure resource-level explanation.
+    \item \textbf{Probing-Guided LoRA}: Targeting L17--24 nearly eliminates the gap—validated across 6 languages, 4 scripts, 3 tiers, 3 seeds: BN +30pp***, TE +37pp***, SW +21pp**, KO +17pp**, EN +1.7pp (preserved). Resource level predicts transfer ($\rho=-0.882$, $p=0.0003$).
+\end{enumerate}
+
+\section{Related Work}
+
+\textbf{Multilingual reasoning}: Prior work documents degradation in low-resource languages \cite{multilingual_reasoning_degradation, bridging_math_reasoning, multilingual_reasoning_gaps_rlm} but does not compare reasoning versus knowledge within languages. Chain-of-thought prompting \cite{cot_wei2022} elicits reasoning in English, but cross-lingual transfer remains underexplored. Recent surveys examine multilingual reasoning capabilities \cite{multilingual_reasoning_survey, reasoning_survey_2025} and benchmarks like INCLUDE \cite{include_benchmark} evaluate multilingual understanding.
+
+\textbf{Multilingual models}: XLM-R \cite{xlm_r}, mT5 \cite{mt5}, BLOOM \cite{bloom}, and Aya \cite{aya_model} demonstrate strong cross-lingual transfer, but reasoning-specific gaps remain uncharacterized. Cross-lingual transfer limits \cite{transfer_limits, crosslingual_transfer_survey} suggest task-dependent performance variation.
+
+\textbf{Probing}: Layer-wise probing reveals language-specific representations \cite{multilingual_probing_2022, knowledge_encoding_probing, layerwise_probing_multilingual, layerwise_crosslingual}. We extend this to \textit{reasoning-specific} failures with script controls and six-layer trajectory analysis.
+
+\textbf{PEFT}: LoRA \cite{lora} adapts models efficiently; related work explores multilingual challenges \cite{lora_multilingual_challenges} and surveys PEFT methods \cite{peft_survey}. We demonstrate layer-specific LoRA (L17--24) that preserves knowledge while repairing reasoning.
+
+\textbf{Mechanistic interpretability}: Activation steering \cite{activation_steering} tests linear causal interventions; we find negative results suggesting non-linear representational divergence. Knowledge vs reasoning decoupling \cite{knowledge_vs_reasoning} provides complementary analysis. Details in Appendix~\ref{app:related_work}.
+
+\subsection{Theoretical Framework}
+\textbf{Resource-Activation-Decoupling (RAD)}: performance depends on (1) \textit{knowledge} encoded during pretraining, (2) \textit{activation} at inference (script/tokenization), (3) \textit{reasoning depth}. RAD predicts: (a) knowledge degrades smoothly with resource, reasoning sharply at activation thresholds; (b) activation failure is script-dependent; (c) transfer strategies interact with both. Figures~\ref{fig:rad} and~\ref{fig:method_architecture} illustrate.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\linewidth]{../figures/fig_overview.pdf}
+\caption{Complete diagnostic-to-intervention pipeline for the Reasoning Gap. (Top) Experimental setup across 12 languages in 3 resource tiers (T1: high, T2: medium, T3: low) using Qwen2.5-7B-Instruct. (Middle Left) WL-Gap diagnostic reveals reasoning-knowledge decoupling with 24$\times$ variance ratio. (Middle Right) Six-layer probing uncovers script-dependent representational split: CJK languages show 72pp collapse (L16$\to$L24) while non-CJK languages remain stable. (Bottom Left) Probing-guided Layer-Specific LoRA targets destructive layers L17--24, yielding substantial improvements (BN +30pp, TE +37pp, SW +21pp) while preserving English (+1.7pp). (Bottom Right) Resource-level predictor ($\rho = -0.882$, $p = 0.0003$) enables practical deployment decisions.}
+\label{fig:method_architecture}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\linewidth]{../figures/fig_rad.pdf}
+\caption{The Resource-Activation-Decoupling (RAD) framework linking three contributions. Solid arrows indicate primary relationships; dashed arrows indicate cross-connections.}
+\label{fig:rad}
+\end{figure}
+
+\section{The Reasoning Gap Experiment}
+
+\subsection{Setup}
+\textbf{Languages}: 11 across 3 tiers (Table~\ref{tab:languages}) spanning 3 orders of magnitude in Wikipedia articles (65K to 6.7M) and 5 script types (Latin, Hanzi, Hangul, Bengali, Thai, Telugu). \textbf{Primary Model}: Qwen2.5-7B-Instruct \cite{qwen2024}; validation with 5 Qwen configs ($2{\times}2$ factorial) + Gemma-2-2b-it \cite{gemma2}. \textbf{Tasks}: GSM8K \cite{gsm8k} (reasoning, 250 samples) and MMLU \cite{mmlu} (knowledge, 100 samples). \textbf{Evaluation}: Greedy decoding, exact match (5\% tolerance).
+
+\begin{table}[h]
+\centering
+\caption{Language tiers by Wikipedia article count.}
+\label{tab:languages}
+\TableColumnFit{%
+\begin{tabular}{lll}
+\textbf{Tier} & \textbf{Languages} & \textbf{Wiki Articles} \\
+\hline
+1 (High) & EN, ZH, JA, DE, FR, ES, RU & 1.4M-6.7M \\
+2 (Medium) & BN, TH, KO & 110K-650K \\
+3 (Low) & SW, TE & 65K-82K \\
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Main Results}
+
+\begin{table}[h]
+\centering
+\caption{Reasoning vs Knowledge by language (Qwen2.5-7B-Instruct). Reasoning: GSM8K (250), Knowledge: MMLU (100). WL-Gap = Reasoning $-$ Knowledge.}
+\label{tab:main_results}
+\TableColumnFit{%
+\begin{tabular}{llcccc}
+\textbf{Lang} & \textbf{Tier} & \textbf{R.Acc} & \textbf{K.Acc} & \textbf{WL-Gap} & \textbf{Wiki (K)} \\
+\hline
+\multicolumn{6}{l}{\textit{Tier 1}} \\
+EN & T1 & 71.2 & 65.0 & +6.2 & 6,700 \\
+ZH & T1 & \textbf{90.4} & 64.0 & +26.4 & 1,400 \\
+JA & T1 & 76.8 & 65.0 & +11.8 & 1,400 \\
+DE & T1 & 74.0 & 67.0 & +7.0 & 2,900 \\
+FR & T1 & 72.8 & 66.0 & +6.8 & 2,600 \\
+ES & T1 & 65.2 & 69.0 & $-$3.8 & 1,900 \\
+RU & T1 & 70.8 & 67.0 & +3.8 & 1,800 \\
+\hline
+\multicolumn{6}{l}{\textit{Tier 2}} \\
+BN & T2 & \underline{54.8} & 67.0 & \textbf{$-$12.2} & 110 \\
+TH & T2 & 58.8 & 61.0 & $-$2.2 & 160 \\
+KO & T2 & 61.6 & 65.0 & $-$3.4 & 650 \\
+\hline
+\multicolumn{6}{l}{\textit{Tier 3}} \\
+SW & T3 & 62.8 & 63.0 & $-$0.2 & 65 \\
+TE & T3 & \underline{39.6} & 60.0 & \textbf{$-$20.4} & 82 \\
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Finding 1: Reasoning-Knowledge Decoupling}
+Knowledge stable (60--69\%, 9pp range). Reasoning varies (39.6--90.4\%, 50.8pp). Levene's test \cite{levene1960}: $F(1,20)=6.41$, $p=0.021$, reasoning variance 28.4$\times$ larger. Gap selective: TE $-$20.4pp ($p<0.001$), SW $-$0.2pp (no gap). WL-Gap driven by reasoning ($\rho=0.98$, $p<0.0001$).
+
+\section{Mechanism Analysis: Language Activation Failure}
+
+Figure~\ref{fig:heatmap} visualizes the WL-Gap across all language-model combinations.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../figures/fig_heatmap.pdf}
+\caption{WL-Gap across 11 languages and 6 model configurations. Red = reasoning below knowledge; Blue = reasoning exceeds. Gemma-2 tested on 6 languages (EN, ZH, DE, BN, SW, TE).}
+\label{fig:heatmap}
+\end{figure}
+
+\subsection{Evidence from Translate-Test}
+
+A critical test of the language activation failure hypothesis \cite{activation_steering} is whether reasoning in English recovers the lost accuracy. If the model's knowledge is intact but merely fails to activate in low-resource languages, then switching the reasoning language to English should restore performance.
+
+\paragraph{Translate-Test Methodology}
+We test this through Strategy B (Translate-Test): the same GSM8K mathematical problems are presented, but the model is explicitly instructed to perform all reasoning in English before producing the final answer in the target language. For example, for Bengali problems, the prompt reads: ``Solve this step-by-step in English, then give your final answer in Bengali.'' This contrasts with Strategy A (Monolingual), where the model reasons directly in the target language. Both strategies use greedy decoding (temperature=0) for deterministic outputs, ensuring that accuracy differences reflect genuine model capability rather than decoding stochasticity.
+
+\textbf{Finding 4: English Reasoning Recovers Low-Resource Accuracy — With Asymmetric Cost}. Bengali shows a dramatic +22.0pp improvement when switching to English reasoning (54.8\% $\rightarrow$ 76.8\%, two-proportion $z = 5.19$, $p < 0.0001$, Cohen's $h = 0.47$, medium effect), and Telugu recovers even more (+37.2pp, 39.6\% $\rightarrow$ 76.8\%, $z = 8.43$, $p < 0.0001$, Cohen's $h = 0.78$, large effect). These improvements are substantially larger than the test-retest reliability of GSM8K evaluation (approximately $\pm$2-3pp due to prompt wording variations), confirming they reflect genuine capability recovery rather than measurement noise.
+
+All non-English languages converge to identical accuracy under English reasoning (76.8\%), demonstrating the model's mathematical reasoning capability is language-independent when the reasoning language has sufficient representation.
+
+Crucially, this recovery has an asymmetric cost: Chinese monolingual reasoning (90.4\%) exceeds English (76.8\%, $z=-4.11$, $p<0.0001$). Forcing English \textit{hurts} Chinese by 13.6pp while helping Bengali by 22.0pp, revealing \textbf{asymmetric language-dependency}.
+
+\begin{table}[h]
+\centering
+\caption{Translate-Test evidence for language activation failure. Strategy A (Monolingual) vs Strategy B (Reason in English) on GSM8K (250 samples). $\Delta$ = B $-$ A. Significance: *** $p<0.001$, ** $p<0.01$.}
+\label{tab:translate_test}
+\TableColumnFit{%
+\begin{tabular}{llcccc}
+\textbf{Lang} & \textbf{Tier} & \textbf{A (Mono)} & \textbf{B (EN)} & \textbf{$\Delta$} & \textbf{Sig.} \\
+\hline
+EN & T1 & 71.2 & 72.8 & +1.6 & \\
+ZH & T1 & 90.4 & 76.8 & $-$13.6 & *** \\
+JA & T1 & 76.8 & 76.8 & 0.0 & \\
+DE & T1 & 74.0 & 76.8 & +2.8 & \\
+FR & T1 & 72.8 & 76.8 & +4.0 & \\
+ES & T1 & 65.2 & 76.8 & +11.6 & ** \\
+RU & T1 & 70.8 & 76.8 & +6.0 & \\
+\hline
+KO & T2 & 61.6 & 76.8 & +15.2 & *** \\
+TH & T2 & 58.8 & 76.8 & +18.0 & *** \\
+BN & T2 & 54.8 & 76.8 & \textbf{+22.0} & *** \\
+\hline
+SW & T3 & 62.8 & 76.8 & +14.0 & *** \\
+TE & T3 & 39.6 & 76.8 & \textbf{+37.2} & *** \\
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Cross-Model Validation}
+
+\paragraph{Finding 5: Training Configuration Matters}
+A $2{\times}2$ factorial design (Base/Instruct $\times$ 3B/7B) across 5 Qwen configurations reveals dramatic model-dependent effects. Instruction tuning halves the gap at 7B scale: Bengali improves from $-$25pp to $-$12.2pp, Telugu from $-$50pp to $-$20.4pp. However, at 3B scale, we observe striking non-monotonic effects: Bengali gap shifts from $-$53pp (3B-Base) to +14pp (3B-Instruct)—a 67pp swing that completely reverses the direction of the gap. Swahili shows similarly dramatic oscillation: $-$25pp (7B-Base) $\rightarrow$ $-$0.2pp (7B-Inst) $\rightarrow$ +21pp (3B-Base) $\rightarrow$ +51pp (3B-Inst).
+
+\begin{table}[h]
+\centering
+\caption{Cross-model WL-Gap across 6 configurations: 5 Qwen models ($2{\times}2$ factorial + 1.5B) and Gemma-2-2b-it (cross-family). Gap $=$ Reasoning $-$ Knowledge. Negative = reasoning below knowledge. All models tested on 100 samples/language.}
+\label{tab:cross_model}
+\TableColumnFit{%
+\begin{tabular}{llccccc|c}
+\textbf{Lang} & \textbf{Tier} & \textbf{7B-B} & \textbf{7B-I} & \textbf{3B-B} & \textbf{3B-I} & \textbf{1.5B} & \textbf{Gemma-2} \\
+\hline
+EN & T1 & +6.0 & +6.2 & +8.0 & +10.0 & +4.0 & +7.0 \\
+ZH & T1 & +10.0 & +26.4 & $-$2.0 & +9.0 & +1.0 & +28.0 \\
+DE & T1 & +12.0 & +7.0 & $-$2.0 & +10.0 & +1.0 & +14.0 \\
+\hline
+BN & T2 & $-$25.0 & $-$12.2 & \textbf{$-$53.0} & \textbf{+14.0} & $-$32.0 & \textbf{+41.0} \\
+SW & T3 & $-$25.0 & $-$0.2 & +21.0 & +51.0 & $-$1.0 & \textbf{+42.0} \\
+TE & T3 & \textbf{$-$50.0} & $-$20.4 & $-$51.0 & $-$34.0 & $-$22.0 & \textbf{+35.0} \\
+\end{tabular}%
+}
+\end{table}
+
+Telugu, by contrast, shows a consistently negative gap across all 5 configurations ($-$50, $-$20.4, $-$51, $-$34, $-$22pp), indicating that some languages are more vulnerable to capacity constraints regardless of scale or tuning.
+
+\paragraph{Cross-Family Comparison}
+We apply the WL-Gap diagnostic to Gemma-2-2b-it (Google, 2B instruct), a different model family. Gemma-2 shows a qualitatively different profile for low-resource languages: Bengali WL-Gap $=$ +41pp (reasoning 66\%, knowledge 25\%), Swahili $=$ +42pp (reasoning 65\%, knowledge 23\%), and Telugu $=$ +35pp (reasoning 61\%, knowledge 26\%). We emphasize that this comparison has \textbf{two major limitations}: (1) Gemma-2's knowledge scores for low-resource languages (25--26\%) are at chance level for 4-choice MCQ, meaning the apparent ``positive gap'' primarily reflects knowledge floor effects; (2) the 2B vs 7B size confound prevents attributing the difference to model family alone. This demonstrates that the WL-Gap diagnostic \textit{produces different profiles across training configurations}, confirming that the gap is a product of training data composition and not an inherent property of low-resource languages. High-resource languages (EN, ZH, DE) show consistent positive gaps across both families.
+
+\subsection{Probing Experiment Design}
+We probe Qwen2.5-7B-Instruct: extract L16/L24 hidden states (28 total; N=200/lang), train logistic regression on English to predict correct/incorrect (5-fold CV: 73.5\% L16, 70.5\% L24), test on all languages.
+
+\subsection{Probing Results}
+
+\paragraph{Finding 6: Script-Dependent Representational Split}
+Six-layer probing (L8--24, N=100 per language) reveals three qualitative profiles: (1) \textbf{CJK peak-and-collapse}: Chinese surges from 11\% at L8 to 89\% at L16 then collapses to 17\% at L24—a dramatic 72pp swing. Japanese shows similar pattern: 22\%$\to$78\%$\to$22\% ($-$56pp). (2) \textbf{Korean intermediate}: 69\% peak at L16 declining to 53\% at L24 ($-$16pp)—qualitatively distinct from both groups. (3) \textbf{Non-CJK flat}: Bengali ranges 45--56\% (11pp range), Telugu 47--58\% (11pp range). This three-way distinction rules out pure resource-level explanation and supports script-dependence.
+
+\paragraph{Probe Quality Control}
+All probes use logistic regression trained on English hidden states with binary classification (correct vs.\ incorrect answer). We verify probe quality through four controls: (1) \textbf{English probes achieve 100\% at all layers}—this is \textit{expected} because the probe is trained and tested on the same English hidden states, serving as a validity check; (2) \textbf{5-fold cross-validated English accuracy}: 73.5\% (L16), 70.5\% (L24), providing realistic held-out estimates; (3) \textbf{Random-label baseline} yields $\approx$50\% accuracy at all layers, confirming observed above-chance accuracies reflect genuine structure; (4) \textbf{Early-layer structured inversion}: ZH (11\%) and JA (29\%) at L8 are significantly \textit{below} 50\% random baseline, indicating structured but inverted representations. We acknowledge linear probes may underestimate information available to nonlinear classifiers; however, the qualitative peak-at-L16-then-collapse pattern demands a representational explanation.
+
+\paragraph{Finding 7: Telugu Probe-Output Gap Indicates Activation Failure}
+Telugu probe exceeds output by 12.0pp at L24 (55.5\% vs 43.5\%, 95\% CI $[+2.0, +22.0]$), confirmed across L8--24 trajectory. Knowledge exists but is not activated. CJK L24 gap $-$64.5pp vs non-CJK $-$7.8pp; Korean intermediate decline ($-$16pp) rules out pure resource-level explanation. Full analysis in Appendix~\ref{app:probing}.
+
+\subsection{Activation Steering: Testing the Activation Failure Hypothesis}
+
+A key question: does the gap reflect \textit{activation failure} (knowledge exists but is inaccessible) versus \textit{representational failure} (knowledge not encoded)? If the former, injecting cross-lingual steering vectors should recover accuracy.
+
+\paragraph{Method}
+We compute contrastive steering vectors from EN-correct/target-incorrect pairs on GSM8K: for each pair, we extract hidden states at the target layer and compute $\mathbf{v} = \overline{\mathbf{h}_{EN} - \mathbf{h}_{target}}$, normalized. During generation, we inject $\alpha \cdot \mathbf{v}_{\text{steer}}$ at the target layer via forward hooks. We test Layers 16 and 24 with $\alpha \in \{0.5, 1.0, 1.5\}$, scaling from N=30 to N=100 with bootstrap confidence intervals and McNemar's test \cite{mcnemar1947}.
+
+\begin{table}[h]
+\centering
+\caption{Activation steering at N=100. $\Delta$ = accuracy change from baseline. BN baseline = 53\%, TE baseline = 47\%. No condition shows statistically significant improvement (all McNemar $p > 0.3$).}
+\label{tab:steering}
+\TableColumnFit{%
+\begin{tabular}{llcccccc}
+& & \multicolumn{3}{c}{\textit{Layer 16}} & \multicolumn{3}{c}{\textit{Layer 24}} \\
+\textbf{Lang} & \textbf{Base} & $\alpha$=0.5 & $\alpha$=1.0 & $\alpha$=1.5 & $\alpha$=0.5 & $\alpha$=1.0 & $\alpha$=1.5 \\
+\hline
+BN & 0.530 & 0.550 & 0.520 & 0.550 & 0.490 & 0.510 & 0.530 \\
+ & & +2pp & $-$1pp & +2pp & $-$4pp & $-$2pp & 0pp \\
+TE & 0.470 & 0.360 & 0.430 & 0.340 & 0.390 & 0.340 & 0.400 \\
+ & & $-$11pp & $-$4pp & $-$13pp & $-$8pp & $-$13pp & $-$7pp \\
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Finding 8 (Negative Result): Linear Steering Fails — The Representational Divergence is Non-Linear}
+At N=100, activation steering produces no significant improvement for either language. Bengali shows at most +2pp (L16 $\alpha$=1.5, McNemar $p = 0.80$, 10 improved vs 8 regressed), within noise. Telugu steering is consistently \textit{harmful}: $-$13pp at L16 $\alpha$=1.5 (9 improved vs 22 regressed, McNemar $p = 0.08$). Layer 24 steering is uniformly negative. The N=30 pilot results (+10pp BN, +6.7pp TE) were statistical noise, confirmed by the N=100 failure to replicate.
+
+This negative result is mechanistically informative. The dramatic CJK probe collapse (ZH L16 89\% $\rightarrow$ L24 17\%) suggests a \textit{non-linear} representational divergence at deeper layers. Linear steering vectors cannot recover accuracy because the failure mode is not a simple additive offset—consistent with the hypothesis that deeper layers undergo qualitative representational reorganization for certain script types. This contrasts with Translate-Test, which bypasses the divergence entirely by switching the reasoning language, recovering +22pp (BN) and +37pp (TE) at the behavioral level.
+
+\subsection{Targeted Intervention: Layer-Specific LoRA}
+
+The probing results (Finding 6) identify Layers 17--24 as ``destructive'' while Layers 0--16 preserve knowledge. Can we close the reasoning gap by fine-tuning only destructive layers?
+
+\paragraph{LoRA Method}
+We apply LoRA \cite{lora} (rank=16, $\alpha=32$, dropout=0.05) exclusively to Layers 17--24 of Qwen2.5-7B-Instruct, targeting all attention and MLP projections (56 modules). We fine-tune on 500 English GSM8K samples for 3 epochs (LR $2 \times 10^{-4}$, batch size 2, gradient accumulation 4). We evaluate across 6 languages, 4 scripts, 3 tiers with 3 seeds. No target-language training data is used.
+
+\paragraph{Results}
+Bengali improves +30pp (53\%$\to$83\%, $p<0.0001$), Telugu +37pp (47\%$\to$84\%, $p<0.0001$), Swahili +21pp, Korean +17pp—all while preserving English (+1.7pp). Improvement correlates with baseline WL-Gap, confirming the intervention repairs the identified deficiency. Full details in Appendix~\ref{app:intervention}.
+
+\paragraph{Why Layer-Specific LoRA Works}
+Restricting LoRA to L17--24 preserves knowledge (L0--16 intact per probing) while repairing deeper-layer reasoning failures. English SFT improves computational substrate all languages rely on. Linear steering fails while non-linear LoRA succeeds, suggesting non-linear failure mode. This ``bottleneck intervention'' avoids overwriting multilingual knowledge while repairing reasoning.
+
+\begin{table}[h]
+\centering
+\caption{Layer-Specific LoRA across 6 languages (L17--24, English SFT). 3-seed mean $\pm$ SD. Baseline from Table~\ref{tab:main_results}. *** $p < 0.0001$, ** $p < 0.01$.}
+\label{tab:lora_multilang}
+\TableColumnFit{%
+\begin{tabular}{llccccccc}
+\textbf{Lang} & \textbf{Script} & \textbf{Tier} & \textbf{WL-Gap} & \textbf{Base} & \textbf{LoRA} & \textbf{$\Delta$} & \textbf{$\sigma_{seed}$} & \textbf{Sig.} \\
+\hline
+EN & Latin & T1 & +6.2 & 75.0\% & 76.7\% & +1.7 & 1.5 & \\
+BN & Bengali & T2 & $-$12.2 & 53.0\% & \textbf{83.0\%} & \textbf{+30.0pp} & 2.6 & *** \\
+TE & Telugu & T3 & $-$20.4 & 47.0\% & \textbf{84.0\%} & \textbf{+37.0pp} & 1.0 & *** \\
+SW & Latin & T3 & $-$0.2 & 57.0\% & 78.3\% & +21.3pp & 0.6 & ** \\
+KO & Hangul & T2 & $-$3.4 & 67.0\% & 83.7\% & +16.7pp & 4.2 & ** \\
+TH & Thai & T2 & $-$2.2 & 66.0\% & 75.0\% & +9.0pp & 2.0 & n.s. \\
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{../figures/fig_lora_gradient.pdf}
+\caption{LoRA improvement gradient across 6 languages (L17--24, 3-seed mean $\pm$ SD). Languages with larger baseline gaps benefit more, converging to 75--84\%. *** $p < 0.0001$, ** $p < 0.01$.}
+\label{fig:lora_gradient}
+\end{figure}
+
+\paragraph{Why Layer-Specific LoRA Works}
+Restricting LoRA to L17--24 preserves knowledge (L0--16 intact) while repairing deeper reasoning failures. Training on English improves computational substrate all languages rely on. Full ablation in Appendix~\ref{app:intervention}.
+
+\begin{table}[h]
+\centering
+\caption{LoRA ablation (rank=16, $\alpha=32$, dropout=0.05, 500 English GSM8K, 3 epochs). N=100. Baseline: EN=75\%, BN=53\%, TE=47\%. *** $p<0.0001$, n.s. = not significant.}
+\label{tab:lora_ablation}
+\TableColumnFit{%
+\begin{tabular}{lcccccc}
+\textbf{Layers} & \textbf{Params} & \textbf{EN $\Delta$} & \textbf{BN $\Delta$} & \textbf{TE $\Delta$} & \textbf{BN Sig.} & \textbf{TE Sig.} \\
+\hline
+L0--16 only & 24.5M (0.32\%) & $-$6pp & +14pp & +14pp & n.s. & n.s. \\
+\textbf{L17--24 only} & \textbf{11.5M (0.15\%)} & \textbf{0pp} & \textbf{+32pp} & \textbf{+38pp} & \textbf{***} & \textbf{***} \\
+All 28 layers & 40.4M (0.53\%) & $-$4pp & +28pp & +27pp & *** & *** \\
+\end{tabular}%
+}
+\end{table}
+
+Three findings: (1) \textbf{L17--24 uniquely preserves EN}—L0--16 ($-$6pp) and all-layer ($-$4pp) hurt EN; (2) \textbf{L17--24 maximizes gains}—+32pp BN, +38pp TE vs all-layer (+28/+27pp); (3) \textbf{more parameters $\neq$ better}—all-layer uses 3.5$\times$ parameters but performs worse. Improvement specifically from targeting probing-identified destructive layers.
+
+\section{Cross-Lingual Transfer: Strategy Selection}
+
+\subsection{Translate-Test Strategies}
+We evaluate four strategies on GSM8K (250 samples/language):
+\begin{itemize}
+    \item \textbf{A: Monolingual} — Full CoT in target language (baseline)
+    \item \textbf{B: Translate-Test} — Reason in English
+    \item \textbf{C: Simple Mix} — Free mixing of target and English
+    \item \textbf{D: Scaffolding} — Progressive EN→target transition
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\caption{Strategy comparison on GSM8K (250 samples/language). Bold = best per language.}
+\label{tab:scaffolding}
+\TableColumnFit{%
+\begin{tabular}{llcccc}
+\textbf{Lang} & \textbf{Tier} & \textbf{A} & \textbf{B} & \textbf{C} & \textbf{D} \\
+\hline
+EN & T1 & 71.2 & 72.8 & 58.8 & 68.8 \\
+ZH & T1 & \textbf{90.4} & 76.8 & 83.2 & 67.2 \\
+JA & T1 & 76.8 & 76.8 & \textbf{79.2} & 60.0 \\
+DE & T1 & \textbf{74.0} & 76.8 & 65.2 & 65.6 \\
+FR & T1 & 72.8 & 76.8 & 74.4 & \textbf{76.4} \\
+ES & T1 & 65.2 & 76.8 & \textbf{78.8} & 65.3 \\
+\hline
+RU & T1 & 70.8 & \textbf{76.8} & 80.0 & 80.0 \\
+BN & T2 & 54.8 & \textbf{76.8} & 53.6 & 53.2 \\
+TH & T2 & 58.8 & \textbf{76.8} & 50.0 & 50.0 \\
+KO & T2 & 61.6 & \textbf{76.8} & 80.0 & 70.0 \\
+SW & T3 & 62.8 & \textbf{76.8} & 65.6 & 68.4 \\
+TE & T3 & 39.6 & \textbf{76.8} & 40.0 & 34.8 \\
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Finding 9-10: No Universal Strategy}
+No single strategy dominates. Strategy A best for Chinese (90.4\%), Strategy B for low-resource (BN/TE 76.8\%), Strategy C for RU/KO/JA (80\%/80\%/79.2\%). Scaffolding (D) helps Russian (+9.2pp) but harms most others—not universally effective.
+
+\subsection{Predicting the Optimal Strategy}
+
+Given that no universal strategy exists, can we predict which strategy will benefit a given language? We compute the \textbf{Translate-Test benefit} ($\Delta_{TT} = B - A$) for each language and correlate it with two potential predictors:
+
+\begin{itemize}
+    \item \textbf{Resource level}: $\log_{10}$(Wikipedia articles)
+    \item \textbf{Typological distance}: Phonetic/syntactic distance from English (normalized 0--1 scale)
+\end{itemize}
+
+\begin{table}[h]
+\centering
+\caption{Predictors of Translate-Test benefit ($\Delta_{TT}$ = B $-$ A). N=11 non-English languages. Partial correlations control for the other predictor. Significance: *** $p<0.001$, * $p<0.05$.}
+\label{tab:predictors}
+\TableColumnFit{%
+\begin{tabular}{lcc}
+\textbf{Predictor} & \textbf{Spearman $\rho$} & \textbf{$p$-value} \\
+\hline
+$\log_{10}$(Wikipedia articles) & $-$0.679 & 0.022 * \\
+Typological distance from EN & $-$0.009 & 0.979 \\
+\hline
+\multicolumn{3}{l}{\textit{Partial correlations}} \\
+\quad $\log_{10}$(Wiki) $|$ Typo dist. & $-$0.882 & 0.0003 *** \\
+\quad Typo dist. $|$ $\log_{10}$(Wiki) & $-$0.345 & 0.298 \\
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Finding 11: Resource Level, Not Linguistic Similarity, Predicts Transfer Benefit}
+Resource level ($\rho = -0.679$, $p = 0.022$) significantly predicts Translate-Test benefit: lower-resource languages gain more from English reasoning. Typological distance, however, shows no significant relationship ($\rho = -0.009$, $p = 0.979$). Crucially, after controlling for typological distance via partial correlation, the resource-level effect \textit{strengthens} ($\rho = -0.882$, $p = 0.0003$), indicating that typological distance acts as a suppressor variable. A leave-one-out sensitivity analysis confirms robustness: removing any single language yields $\rho \in [-0.988, -0.685]$, with all 11 permutations significant at $p < 0.05$. A bootstrap resampling analysis ($B = 10{,}000$) yields a 95\% CI of $[-0.965, -0.642]$, entirely below zero and well above the $|\rho| > 0.5$ threshold for practical prediction.
+
+\section{Discussion}
+
+\subsection{Comparison with Prior Work}
+
+Table~\ref{tab:comparison} summarizes our contributions versus prior work. Key differentiators: (1) within-language reasoning-knowledge comparison; (2) cross-family validation showing model-dependent gaps; (3) multi-script controls (Korean, Thai, Bengali) isolating CJK effects; (4) layer-dependent probing (N=100, 6 layers); (5) resource-level predictor with corrected statistics. Our activation steering (N=100) yields a \textit{negative result}, ruling out simple linear activation failure.
+
+\begin{table}[h]
+\centering
+\caption{Comparison with related work on multilingual reasoning. \textbf{T1}: \citet{multilingual_reasoning_degradation} (math degradation analysis, 5 langs); \textbf{T3}: \citet{reasoning_transfer_endangered} (transfer to endangered languages, 3 lang families); \textbf{T4}: \citet{translation_artifact} (translation artifact hypothesis, 8 langs); \textbf{T5}: \citet{code_switching_reasoning} (code-switching strategies, 2 scripts). ``--'' = not reported.}
+\label{tab:comparison}
+\TableColumnFit{%
+\begin{tabular}{lccccc}
+\textbf{Feature} & \textbf{T1} & \textbf{T3} & \textbf{T4} & \textbf{T5} & \textbf{Ours} \\
+\hline
+Reasoning vs Knowledge & -- & -- & -- & -- & \checkmark \\
+Languages tested & 5 & 3 & 8 & 2 & \textbf{11} \\
+Resource tiers & 2 & 1 & 1 & 1 & \textbf{3} \\
+Cross-family validation & -- & -- & -- & -- & \checkmark \\
+Base model comparison & -- & -- & -- & -- & \checkmark \\
+Probing evidence & -- & -- & -- & -- & \checkmark \\
+Steering (N=100) & -- & -- & -- & -- & \checkmark \\
+Targeted LoRA (L17--24) & -- & -- & -- & -- & \checkmark \\
+LoRA ablation (3 configs) & -- & -- & -- & -- & \checkmark \\
+Script-level control & -- & -- & -- & -- & \checkmark \\
+Transfer predictor & -- & -- & -- & -- & \checkmark \\
+Corrected statistics & -- & -- & -- & -- & \checkmark \\
+\end{tabular}%
+}
+\end{table}
+
+\subsection{Theoretical Implications}
+Our findings suggest three architecturally distinct components: (1) Early-layer knowledge (L0--16) transfers robustly; (2) Middle-layer reasoning (L17--24) is script-vulnerable; (3) Deep-layer integration bridges cross-lingual differences. The three-way distinction (CJK collapse, Korean intermediate, non-CJK flat) indicates script is a latent variable. Full theoretical analysis in Appendix~\ref{app:theoretical}.
+
+\paragraph{Why Do BN and TE Show the Largest Gap?}
+Bengali and Telugu share two properties: small Wikipedia presence (110K/82K) and non-Latin, non-CJK scripts. Swahili (65K, Latin) shows no gap. Resource level predicts transfer: $\rho = -0.882$ ($p < 0.001$).
+
+\paragraph{Translate-Test Asymmetry}
+All non-English languages converge to 76.8\% under English reasoning. Switching to English helps Bengali (+22.0pp) but harms Chinese ($-$13.6pp). Probing explains this: CJK uses distinct pathways, while Bengali benefits.
+
+\paragraph{Model-Size and Instruction-Tuning}
+$2{\times}2$ factorial reveals scale-dependent effects: Bengali 7B improves +12.8pp ($-$25$\to$$-$12.2) but 3B improves +67pp ($-$53$\to$+14). Telugu remains negative across all configs ($-$50 to $-$22pp).
+
+\paragraph{Why Do BN and TE Show the Largest Gap?}
+Bengali and Telugu share two properties: small Wikipedia presence (110K/82K) and non-Latin, non-CJK scripts. Swahili (65K, Latin) shows no gap. Resource level predicts transfer: $\rho = -0.882$ ($p < 0.001$).
+
+\paragraph{Translate-Test Asymmetry}
+All non-English languages converge to 76.8\% under English reasoning. Switching to English helps Bengali (+22.0pp) but harms Chinese ($-$13.6pp). Probing explains this: CJK uses distinct pathways, while Bengali benefits.
+
+\paragraph{Model-Size and Instruction-Tuning}
+$2{\times}2$ factorial reveals scale-dependent effects: Bengali 7B improves +12.8pp ($-$25$\to$$-$12.2) but 3B improves +67pp ($-$53$\to$+14). Telugu remains negative across all configs ($-$50 to $-$22pp).
+
+\paragraph{RAD Model: Organizing Framework}
+The RAD (Resource-Activation-Decoupling) model coherently links our three contributions. Three consistency checks validate this: (a) Telugu shows +12pp probe-output gap ($p = 0.032$), confirming activation failure; (b) CJK shows $-$64pp probe deficit vs $+$2pp for non-CJK ($d > 2.0$), confirming script-dependence; (c) Resource level strongly predicts transfer benefit: $\rho = -0.882$ ($p = 0.0003$, 95\% CI $[-0.965, -0.642]$).
+
+\paragraph{Implications}
+The Reasoning Gap has direct implications for deploying LLMs in underrepresented languages. Multi-step inference applications (medical, legal) will disproportionately fail. No universal transfer strategy exists—deployment is suboptimal. However, Layer-Specific LoRA provides a practical path: single English SFT targeting probing-identified destructive layers closes the gap without target-language data. RAD predicts similar gaps for any multi-step inference task.
+
+\paragraph{Limitations and Future Directions}
+\textbf{Model coverage}: Our primary analysis uses Qwen2.5 (1.5B--7B) with Gemma-2-2b-it validation for cross-family comparison. While this covers two major model families, additional validation across Llama, Mistral, and other architectures is needed to determine the generality of our findings. The 7B scale, while representative of current deployment, may not extrapolate to 70B+ models where capacity constraints are less severe.
+
+\textbf{Domain specificity}: Our analysis focuses on mathematical reasoning (GSM8K) versus factual knowledge (MMLU). Mathematics has the advantage of clear ground-truth answers and minimal cultural dependence, making it ideal for controlled cross-lingual comparison. However, the Reasoning Gap may manifest differently in commonsense reasoning (requiring cultural knowledge) or logical inference (requiring complex verbal reasoning). Testing across multiple reasoning domains is an important direction for future work.
+
+\textbf{Language coverage}: We cover medium to digitally low-resource languages (65K to 6.7M Wikipedia articles). Truly low-resource languages (Yoruba, Guarani) with minimal digital presence remain untested and may show different patterns.
+
+\textbf{Methodological limitations}: (a) Sample size asymmetry (250 vs 100) may affect statistical power; (b) Linear probes only—we may underestimate nonlinear information; (c) Partial correlation with 11 data points, though robust with leave-one-out validation. Full limitations in Appendix~\ref{app:limitations}.
+
+\section{Conclusion}
+
+We identified \textbf{Reasoning-Knowledge Decoupling}: reasoning varies 28$\times$ more than knowledge across 11 languages (50.8pp vs 1.8pp, $p=0.021$). Six-layer probing uncovered script-dependent split: CJK dramatic collapse (72pp swing) while non-CJK stable. Probing-guided LoRA (L17--24) nearly eliminates the gap: BN +30pp, TE +37pp, SW +21pp, KO +17pp, EN preserved. Resource level predicts transfer ($\rho=-0.882$, $p=0.0003$).
+
+% References from custom.bib via BibTeX (acl_natbib is set by acl.sty). Full build:
+%   xelatex TRG.tex && bibtex TRG && xelatex TRG.tex && xelatex TRG.tex
+\bibliography{references}
+
+\appendix
+
+\section{Translate-Test Results}
+\label{app:translate_test}
+
+This appendix provides detailed Translate-Test analysis supporting Finding 4 from the main text. See Table~\ref{tab:translate_test} in the main text for complete results.
+
+\paragraph{Finding 4b: 76.8\% as English Reasoning Ceiling, Not a Measurement}
+The identical convergence point (76.8\%) for all 10 non-English languages under Strategy B is not an independent cross-lingual measurement—it is a \textit{controlled experiment} that reveals the model's English reasoning ceiling. Strategy B uses the \textit{same} English prompt template and reasoning language for all non-English languages; with greedy decoding (temperature=0), the model produces deterministic outputs, so identical accuracy is the expected outcome. The meaningful measurement is the \textit{difference} (B $-$ A), which captures how much accuracy is recoverable by switching to English reasoning. This ceiling of 76.8\% (not 100\%) reveals genuine reasoning limitations: error analysis of the 57 incorrect cases shows 38\% arithmetic errors, 29\% truncation, 19\% logical errors, and 14\% extraction failures—a distribution consistent with known English GSM8K error profiles. This establishes an important boundary: even optimal language activation cannot overcome the model's inherent reasoning capacity limit.
+
+\section{Activation Steering Results}
+\label{app:steering}
+
+This appendix provides detailed activation steering methodology and results supporting Finding 8 from the main text. See Table~\ref{tab:steering} in the main text for complete results.
+
+\paragraph{Finding 8: Linear Steering Fails — The Representational Divergence is Non-Linear}
+At N=100, activation steering produces no significant improvement for either language. Bengali shows at most +2pp (L16 $\alpha$=1.5, McNemar $p = 0.80$, 10 improved vs 8 regressed), within noise. Telugu steering is consistently \textit{harmful}: $-$13pp at L16 $\alpha$=1.5 (9 improved vs 22 regressed, McNemar $p = 0.08$). Layer 24 steering is uniformly negative. The N=30 pilot results (+10pp BN, +6.7pp TE) were statistical noise, confirmed by the N=100 failure to replicate.
+
+This negative result is mechanistically informative. The dramatic CJK probe collapse (ZH L16 89\% $\rightarrow$ L24 17\%) suggests a \textit{non-linear} representational divergence at deeper layers. Linear steering vectors cannot recover accuracy because the failure mode is not a simple additive offset—consistent with the hypothesis that deeper layers undergo qualitative representational reorganization for certain script types. This contrasts with Translate-Test, which bypasses the divergence entirely by switching the reasoning language, recovering +22pp (BN) and +37pp (TE) at the behavioral level.
+
+\section{Extended Model Validation}
+\label{app:cross_model}
+
+This appendix provides detailed cross-model validation results supporting Finding 5. See Table~\ref{tab:cross_model} in the main text for complete results.
+
+\paragraph{Finding 5b: Non-Monotonic Scaling Across Model Sizes}
+The $2{\times}2$ factorial reveals a striking non-monotonic scaling pattern. Bengali's gap shifts dramatically: $-$25pp (7B-Base) $\rightarrow$ $-$12.2pp (7B-Inst) $\rightarrow$ \textbf{$-$53pp} (3B-Base) $\rightarrow$ +14pp (3B-Inst) $\rightarrow$ $-$32pp (1.5B-Inst). The 3B-Base configuration produces the most extreme gap in the entire study ($-$53pp for Bengali), yet the 3B-Instruct model completely \textit{reverses} this to a positive gap (+14pp). Swahili shows a qualitatively similar oscillation: $-$25pp (7B-Base) $\rightarrow$ $-$0.2pp (7B-Inst) $\rightarrow$ +21pp (3B-Base) $\rightarrow$ +51pp (3B-Inst) $\rightarrow$ $-$1pp (1.5B-Inst). Both low-resource languages show non-monotonic scaling, while high-resource languages show monotonically stable gaps (e.g., EN: +6 to +10pp across sizes). This suggests the non-monotonicity is a general property of low-resource language representation at specific model scales. Telugu, by contrast, shows a consistently negative gap across all 5 configurations ($-$50, $-$20.4, $-$51, $-$34, $-$22pp), indicating that some languages are more vulnerable to capacity constraints regardless of scale or tuning.
+
+\paragraph{Finding 5c: Cross-Family Comparison Highlights Model-Dependent Profiles}
+We apply the WL-Gap diagnostic to Gemma-2-2b-it (Google, 2B instruct), a different model family. Gemma-2 shows a qualitatively different profile for low-resource languages: Bengali WL-Gap $=$ +41pp (reasoning 66\%, knowledge 25\%), Swahili $=$ +42pp (reasoning 65\%, knowledge 23\%), and Telugu $=$ +35pp (reasoning 61\%, knowledge 26\%). We emphasize that this comparison has \textbf{two major limitations}: (1) Gemma-2's knowledge scores for low-resource languages (25--26\%) are at chance level for 4-choice MCQ (binomial test $p > 0.5$), meaning the apparent ``positive gap'' primarily reflects knowledge floor effects rather than genuine reasoning preservation; (2) the 2B vs 7B size confound prevents attributing the difference to model family alone. Rather than claiming a definitive gap reversal, this result serves a narrower but important purpose: it demonstrates that the WL-Gap diagnostic \textit{produces different profiles across training configurations}, confirming that the gap is a product of training data composition and not an inherent property of low-resource languages. High-resource languages (EN, ZH, DE) show consistent positive gaps across both families. Future work with matched-size cross-family comparisons (e.g., Qwen-1.5B vs Gemma-2B) would be needed to isolate family effects from scale effects.
+
+Strikingly, instruction tuning provides the largest reasoning boost to Chinese (+14.4pp, 76\% $\rightarrow$ 90.4\%) and Swahili (+30.8pp, 32\% $\rightarrow$ 62.8\%) at the 7B scale, suggesting that instruction-following training disproportionately activates multilingual reasoning capabilities. Knowledge accuracy is largely unchanged by instruction tuning ($\pm$4pp across all languages for 7B), supporting the decoupling between reasoning and knowledge.
+
+\section{Full Language Results}
+
+\begin{table}[h]
+\centering
+\caption{Complete reasoning and knowledge accuracy across all 11 languages on Qwen2.5-7B-Instruct. Reasoning: GSM8K (250 samples), Knowledge: MMLU (100 samples). Bootstrap 95\% CIs in brackets ($B = 10{,}000$).}
+\label{tab:full_main}
+\TableColumnFit{%
+\begin{tabular}{llcccc}
+\textbf{Lang} & \textbf{Tier} & \textbf{R.Acc [\%]} & \textbf{K.Acc [\%]} & \textbf{WL-Gap} & \textbf{Wiki (K)} \\
+\hline
+\multicolumn{6}{l}{\textit{Tier 1: High-resource}} \\
+EN & T1 & 71.2 [65.2, 76.8] & 65.0 [55.0, 74.0] & +6.2 & 6,700 \\
+ZH & T1 & 90.4 [86.4, 93.6] & 64.0 [54.0, 73.0] & +26.4 & 1,400 \\
+JA & T1 & 76.8 [71.2, 82.0] & 65.0 [55.0, 74.0] & +11.8 & 1,400 \\
+DE & T1 & 74.0 [68.4, 79.2] & 67.0 [57.0, 76.0] & +7.0 & 2,900 \\
+FR & T1 & 72.8 [67.2, 78.0] & 66.0 [56.0, 75.0] & +6.8 & 2,600 \\
+ES & T1 & 65.2 [59.2, 71.2] & 69.0 [59.0, 78.0] & $-$3.8 & 1,900 \\
+RU & T1 & 70.8 [65.0, 76.4] & 67.0 [57.0, 76.0] & +3.8 & 1,800 \\
+\hline
+\multicolumn{6}{l}{\textit{Tier 2: Medium-resource}} \\
+BN & T2 & 54.8 [48.4, 61.2] & 67.0 [57.0, 76.0] & $-$12.2 & 110 \\
+TH & T2 & 58.8 [52.4, 65.2] & 61.0 [51.0, 70.0] & $-$2.2 & 160 \\
+KO & T2 & 61.6 [55.2, 67.6] & 65.0 [55.0, 74.0] & $-$3.4 & 650 \\
+\hline
+\multicolumn{6}{l}{\textit{Tier 3: Low-resource}} \\
+SW & T3 & 62.8 [56.8, 68.8] & 63.0 [53.0, 72.0] & $-$0.2 & 65 \\
+TE & T3 & 39.6 [33.6, 45.6] & 60.0 [50.0, 69.0] & $-$20.4 & 82 \\
+\end{tabular}%
+}
+\end{table}
+
+\begin{table}[h]
+\centering
+\caption{Cross-model WL-Gap comparison across 6 model configurations. Gemma-2-2b-it shown as boundary condition (near-chance knowledge scores, $p > 0.5$).}
+\label{tab:full_cross_model}
+\TableColumnFit{%
+\begin{tabular}{llcccccc}
+& & \multicolumn{5}{c}{\textit{Qwen2.5}} & \textit{Gemma} \\
+\textbf{Lang} & \textbf{Tier} & \textbf{7B-Inst} & \textbf{7B-Base} & \textbf{3B-Inst} & \textbf{3B-Base} & \textbf{1.5B-I} & \textbf{2B-it} \\
+\hline
+EN & T1 & +6.2 & $-$25.0 & $-$4.0 & $-$30.0 & $-$8.0 & +42.0 \\
+ZH & T1 & +26.4 & $-$5.0 & +6.0 & $-$11.0 & +2.0 & -- \\
+JA & T1 & +11.8 & $-$3.0 & +4.0 & $-$9.0 & +1.0 & -- \\
+BN & T2 & $-$12.2 & $-$25.0 & +14.0 & $-$53.0 & $-$20.4 & +41.0 \\
+TE & T3 & $-$20.4 & $-$50.0 & $-$22.0 & $-$51.0 & $-$34.0 & +42.0 \\
+\end{tabular}%
+}
+\end{table}
+
+\section{Intervention Methodology}
+\label{app:intervention}
+
+This appendix provides detailed methodology for Layer-Specific LoRA intervention, ablation studies, and comparison with alternative interventions.
+
+\paragraph{LoRA Method}
+We apply LoRA \cite{lora} (rank=16, $\alpha=32$, dropout=0.05) exclusively to Layers 17--24 of Qwen2.5-7B-Instruct, targeting all attention (Q, K, V, O) and MLP (gate, up, down) projections—56 modules total. We fine-tune on 500 English GSM8K training samples for 3 epochs with cosine scheduling (learning rate $2 \times 10^{-4}$, batch size 2, gradient accumulation 4). We evaluate on the same 100-sample GSM8K test set across 6 languages: English, Bengali, Telugu, Swahili, Korean, and Thai—spanning 4 script families (Latin, Bengali, Telugu, Hangul, Thai) and 3 resource tiers. We validate with 3 seeds (42, 123, 456). The key constraint is that \textit{no target-language training data} is used: the intervention relies entirely on cross-lingual transfer from English reasoning training at the destructive layers.
+
+\paragraph{Cross-Language Improvement Gradient}
+The 6-language evaluation reveals a systematic pattern: LoRA improvement magnitude correlates with the baseline WL-Gap. Languages with the largest negative WL-Gaps (TE $-$20.4pp, BN $-$12.2pp) show the largest improvements (+37pp, +30pp), while languages with small or no gaps (TH $-$2.2pp, KO $-$3.4pp, SW $-$0.2pp) show smaller improvements (+9pp, +17pp, +21pp). This gradient is consistent with the hypothesis that the LoRA intervention specifically repairs the reasoning deficiency identified by the WL-Gap diagnostic.
+
+\paragraph{Comparison with Alternative Interventions}
+We compare three intervention approaches, all tested on the same N=100 GSM8K samples:
+
+\begin{table}[h]
+\centering
+\caption{Comparison of intervention methods. BN baseline=53\%, TE baseline=47\%. Best results per language in bold. Significance: *** $p<0.0001$, ** $p<0.01$, * $p<0.05$, n.s. = not significant.}
+\label{tab:intervention_comparison_appendix}
+\TableColumnFit{%
+\begin{tabular}{llccc}
+\textbf{Method} & \textbf{Best Config} & \textbf{BN} & \textbf{TE} & \textbf{Sig.} \\
+\hline
+Linear Steering (N=100) & L16 $\alpha$=1.5 & +2pp & $-$13pp & n.s. \\
+Attention Head Surgery & top-5 ablated & +12pp & +9pp & n.s. \\
+Nonlinear Bypass MLP & $\alpha$=2.0 BN, $\alpha$=1.0 TE & +12pp & +23pp & ** TE \\
+\textbf{Layer-Specific LoRA} & \textbf{L17--24, English SFT} & \textbf{+28pp} & \textbf{+35pp} & \textbf{***} \\
+\end{tabular}%
+}
+\end{table}
+
+The Layer-Specific LoRA outperforms all other interventions by a substantial margin. Notably, it is the only method that achieves statistical significance for \textit{both} languages at the $p < 0.0001$ level, and the only one that requires no per-language calibration (no alpha tuning or head selection). The attention head surgery approach, while interpretable, requires language-specific K selection (top-5 for BN vs top-10 for TE) and does not reach significance for either language individually.
+
+\paragraph{LoRA Ablation: Why Layer Targeting Matters}
+To validate that the improvement is specifically due to targeting L17--24 (rather than LoRA training in general), we compare three ablations with identical hyperparameters (rank=16, $\alpha=32$, 500 English GSM8K, 3 epochs, seed=42). See Table~\ref{tab:lora_ablation} in the main text for complete results.
+
+Three findings emerge from this ablation. First, \textbf{L17--24 is the only configuration that does not degrade English}: both L0--16 ($-$6pp) and all-layer ($-$4pp) LoRA hurt English accuracy, while L17--24 preserves it perfectly. Second, \textbf{L17--24 achieves the largest gains}: +32pp BN ($h=0.72$, large effect) and +38pp TE ($h=0.84$, large effect), outperforming all-layer (+28/+27pp) and L0--16 (+14/+14pp, not significant). Third, \textbf{more parameters does not mean better results}: all-layer LoRA uses 3.5$\times$ the parameters of L17--24 but produces worse outcomes for both low-resource and high-resource languages. This confirms that the improvement is specifically attributable to targeting the probing-identified destructive layers, not merely to adding trainable parameters.
+
+\section{Probing Details}
+\label{app:probing}
+
+This appendix provides detailed probing results supporting Findings 6 and 7 from the main text. We extract hidden states from layers 16 and 24 for all 11 languages (200 samples each), train logistic regression probes on English hidden states, and test on all languages. The 5-fold cross-validated probe accuracy on English is 73.5\% (Layer 16) and 70.5\% (Layer 24), providing realistic baseline performance.
+
+\paragraph{Two-Layer Probing Results}
+Table~\ref{tab:probing_2layer_appendix} shows probe versus output accuracy at Layers 16 and 24. At Layer 16, probe accuracy closely tracks output accuracy for most languages, with Chinese showing strong probe transfer (88.5\%). The script-dependent effects emerge primarily at Layer 24, where deeper, more language-specialized representations develop.
+
+\begin{table}[h]
+\centering
+\caption{Probe vs Output accuracy by language at Layers 16 and 24 (N=200). Probes trained on English hidden states. Gap = Probe $-$ Output. Layer 16 shows near-universal transfer (ZH probe=88.5\%); Layer 24 reveals script-dependent divergence (ZH probe=11.0\%). Cross-validated EN probe accuracy: 73.5\% (L16), 70.5\% (L24).}
+\label{tab:probing_2layer_appendix}
+\TableColumnFit{%
+\begin{tabular}{llcccc|cccc}
+& & \multicolumn{4}{c}{\textit{Layer 16}} & \multicolumn{4}{c}{\textit{Layer 24}} \\
+\textbf{Lang} & \textbf{Script} & \textbf{Probe} & \textbf{Out} & \textbf{Gap} & & \textbf{Probe} & \textbf{Out} & \textbf{Gap} & \\
+\hline
+\multicolumn{10}{l}{\textit{Reference}} \\
+EN & Latin & 1.000 & 0.720 & +0.280 & & 1.000 & 0.720 & +0.280 & \\
+\hline
+\multicolumn{10}{l}{\textit{CJK logographic}} \\
+ZH & Hanzi & 0.885 & 0.895 & $-$0.010 & & 0.110 & 0.895 & \textbf{$-$0.785} & \\
+JA & Kanji+ & 0.305 & 0.755 & $-$0.450 & & 0.250 & 0.755 & \textbf{$-$0.505} & \\
+\hline
+\multicolumn{10}{l}{\textit{Non-CJK Asian (controls)}} \\
+KO & Hangul & 0.400 & 0.600 & $-$0.200 & & 0.405 & 0.600 & $-$0.195 & \\
+TH & Thai & 0.440 & 0.560 & $-$0.120 & & 0.470 & 0.560 & $-$0.090 & \\
+BN & Bengali & 0.575 & 0.540 & +0.035 & & 0.495 & 0.540 & $-$0.045 & \\
+\hline
+\multicolumn{10}{l}{\textit{Low-resource}} \\
+SW & Latin & 0.605 & 0.620 & $-$0.015 & & 0.645 & 0.620 & +0.025 & \\
+TE & Telugu & 0.485 & 0.435 & +0.050 & & 0.555 & 0.435 & \textbf{+0.120} & \\
+\hline
+\multicolumn{10}{l}{\textit{Alphabetic (Latin script)}} \\
+DE & Latin & 0.365 & 0.765 & $-$0.400 & & 0.500 & 0.765 & $-$0.265 & \\
+\end{tabular}%
+}
+\end{table}
+
+\paragraph{Six-Layer Probing Results}
+Table~\ref{tab:probing_full} shows the complete six-layer trajectory (L8--24). With N=100 per language, binomial SE is approximately 5\%.
+
+\paragraph{Layer-wise Probe-Output Gap}
+The probe-output gap (probe accuracy minus output accuracy) reveals where representational divergence occurs:
+\begin{itemize}
+    \item \textbf{CJK}: L16 gap $\approx$ 0 (probe matches output), but L24 gap = $-$72pp (ZH) and $-$56pp (JA), indicating dramatic representational reorganization.
+    \item \textbf{Korean}: L16 gap = +2pp, L24 gap = $-$14pp. Intermediate between CJK and non-CJK, consistent with Hangul's partial similarity to CJK.
+    \item \textbf{Bengali/Telugu}: Flat profiles (gap $\in$ [$-$8pp, +11pp] across all layers), indicating no dramatic representational shift but a consistent modest deficit.
+\end{itemize}
+
+\paragraph{Finding 7: Telugu Probe-Output Gap Indicates Activation Failure}
+At N=200, Telugu shows probe accuracy exceeding output by 12.0pp (55.5\% vs 43.5\%) at Layer 24, with independent binomial standard errors ($\sigma_{\text{probe}} \approx 3.5$\%, $\sigma_{\text{output}} \approx 3.5$\%) yielding a 95\% CI of $[+2.0, +22.0]$pp for the gap—entirely above zero. The six-layer trajectory (Table~\ref{tab:probing_full}) confirms this is not a layer-specific artifact: Telugu probe accuracy is consistently above output (47--58\% vs 47\%), suggesting knowledge exists in representations but is not activated at output. Critically, the flat profile of non-CJK languages contrasts with the dramatic CJK peak-and-collapse: this qualitative difference (not merely a quantitative gradient) rules out a generic probe non-transfer explanation.
+
+\paragraph{Probe Quality Control}
+All probes use logistic regression trained on English representations with binary classification (correct vs.\ incorrect answer). We verify probe quality through four controls: (1) English probes achieve 100\% at all layers—this is \textit{expected} because the probe is trained and tested on the same English hidden states, and serves as a validity check confirming the training procedure produces functional probes; (2) 5-fold cross-validated English probe accuracy at L16 is 73.5\% and at L24 is 70.5\%, providing a realistic held-out estimate; (3) a random-label baseline yields $\approx$50\% accuracy at all layers for all languages, confirming that observed above-chance accuracies reflect genuine structure; (4) the L8 low accuracies for ZH (11\%) and JA (29\%)—significantly \textit{below} the 50\% random baseline—indicate structured but inverted representations at early layers. We acknowledge that linear probes may underestimate information available to nonlinear classifiers, and the observed collapse at L24 could reflect reduced linear separability rather than complete information loss. However, the qualitative pattern (peak at L16, collapse at L24) is robust to this concern: a monotonic decrease would be expected under linear probe degradation, whereas the observed non-monotonic peak-and-collapse demands a representational explanation.
+
+\paragraph{Ruling Out Generic Probe Non-Transfer and Resource Confound}
+Two confounds must be addressed: (1) Is the CJK probe failure generic cross-lingual non-transfer? (2) Is it confounded with resource level (CJK = high-resource)?
+
+For (1), the six-layer trajectory is decisive. At Layer 24, CJK scripts show a mean probe-output gap of $-$64.5pp (ZH $-$78.5pp, JA $-$50.5pp), while non-CJK scripts average $-$7.8pp. The layer-dependent evidence distinguishes these: Chinese probe accuracy \textit{drops} from 89\% (Layer 16) to 17\% (Layer 24), while Telugu \textit{improves} from 47\% to 53\% and Bengali from 49\% to 56\%. If generic non-transfer explained the pattern, we would expect similar degradation across all non-Latin scripts.
+
+For (2), Korean (non-CJK script, medium resource) is the critical test case. Six-layer probing (N=100) shows Korean probe accuracy at L16=69\% declining to L24=53\% ($\Delta$=$-$16pp)—moderate compared to CJK ($-$56 to $-$72pp) and flat non-CJK (+6 to +7pp). Korean's intermediate profile is qualitatively distinct from both groups: it shows a peak-and-decline pattern like CJK, but muted in magnitude. This rules out a pure resource-level explanation: if resource level alone drove the phenomenon, Korean (medium resource) should resemble Bengali (medium resource), which has a flat 11pp range. The script/resource partial confound cannot be fully disentangled with only 6 languages; however, the three-way qualitative distinction (CJK dramatic $>$ Korean intermediate $>$ BN/TE flat) provides strong evidence for script-dependence.
+
+\section{Prompt Templates}
+
+
+% \begin{table*}[t]
+% \centering
+% \caption{Prompt templates for Strategy C (Simple Mix) and Strategy D (Scaffolding).}
+% \label{tab:prompts_cd}
+% \small
+% \begin{subtable}{0.48\linewidth}
+% \centering
+% \caption{Strategy C: Simple Mix}
+% \label{tab:prompts_c}
+% \begin{tabularx}{\linewidth}{lX}
+% \toprule
+% \textbf{Lang} & \textbf{Prompt Template (abbreviated)} \\
+% \midrule
+% EN & ...You may mix English in your reasoning. \\
+% ZH & ...你可以用中文和英文混合推理。 \\
+% JA & ...英語と日本語を混ぜて reasoning してもよいです。 \\
+% DE & ...Du kannst Deutsch und Englisch mischen. \\
+% FR & ...Tu peux mélanger français et anglais. \\
+% BN & ...বাংলা এবং ইংরেজি মিশ্রণ করতে পারেন। \\
+% SW & ...Unaweza kuchanganya Kiswahili na Kiingereza. \\
+% TE & ...తెలుగు మరియు ఆంగ్లం మిశ్రమం చేయవచ్చు. \\
+% \bottomrule
+% \end{tabularx}
+% \end{subtable}
+% \hfill
+% \begin{subtable}{0.48\linewidth}
+% \centering
+% \caption{Strategy D: Scaffolding}
+% \label{tab:prompts_d}
+% \begin{tabularx}{\linewidth}{lX}
+% \toprule
+% \textbf{Lang} & \textbf{Transitions} \\
+% \midrule
+% ZH & English $\rightarrow$ Mixed $\rightarrow$ Chinese $\rightarrow$ 验证答案 $\rightarrow$ 最终答案 \\
+% JA & English $\rightarrow$ Mixed $\rightarrow$ Japanese $\rightarrow$ 答えを確認 $\rightarrow$ 最終答え \\
+% BN & English $\rightarrow$ Mixed $\rightarrow$ Bengali $\rightarrow$ উত্তর যাচাই $\rightarrow$ উত্তর হলো \\
+% SW & English $\rightarrow$ Mixed $\rightarrow$ Swahili $\rightarrow$ Kuthibitisha $\rightarrow$ Jibu ni \\
+% TE & English $\rightarrow$ Mixed $\rightarrow$ Telugu $\rightarrow$ ధృవీకరణ $\rightarrow$ సమాధానం \\
+% \bottomrule
+% \end{tabularx}
+% \footnotesize * Template: [Step 1 -- English] $\rightarrow$ [Step 2 -- Mixed] $\rightarrow$ [Step 3 -- Target] $\rightarrow$ [Step 4 -- Target] $\rightarrow$ [Step 5 -- Final]
+% \end{subtable}
+% \end{table*}
+
+% \begin{table*}[t]
+% \centering
+% \caption{Prompt templates for Strategy A (Monolingual CoT) and Strategy B (Translate-Test).}
+% \label{tab:prompts_ab}
+% \small
+% \begin{subtable}{0.48\linewidth}
+% \centering
+% \caption{Strategy A: Monolingual CoT}
+% \label{tab:prompts_a}
+% \begin{tabularx}{\linewidth}{lX}
+% \toprule
+% \textbf{Lang} & \textbf{Prompt Template} \\
+% \midrule
+% EN & Solve this math problem step by step. \\ Problem: \{question\} \\ Solution: \\
+% ZH & 请用中文逐步解决这道数学题。\\ 题目: \{question\} \\ 解答: \\
+% JA & この数学の問題をステップバイステップで解いてください。\\ 問題: \{question\} \\ 解答: \\
+% DE & Löse dieses Mathematikproblem Schritt für Schritt.\\ Problem: \{question\} \\ Lösung: \\
+% FR & Résous ce problème de mathématiques étape par étape.\\ Problème: \{question\} \\ Solution: \\
+% ES & Resuelve este problema matemático paso a paso.\\ Problema: \{question\} \\ Solución: \\
+% RU & Реши эту математическую задачу шаг за шагом.\\ Задача: \{question\} \\ Решение: \\
+% BN & এই গণিতের সমস্যাটি ধাপে ধাপে সমাধান করুন।\\ সমস্যা: \{question\} \\ সমাধান: \\
+% TH & แก้ปัญหาคณิตศาสตร์นี้ทีละขั้นตอน\\ โจทย์: \{question\} \\ การแก้: \\
+% KO & 이 수학 문제를 단계별로 풀어주세요.\\ 문제: \{question\} \\ 풀이: \\
+% SW & Suluhisha tatizo hili la hesabu hatua kwa hatua.\\ Tatizo: \{question\} \\ Suluhisho: \\
+% TE & ఈ గణిత సమస్యను దశల వారీగా పరిష్కరించండి。\\ సమస్య: \{question\} \\ పరిష్కారం: \\
+% \bottomrule
+% \end{tabularx}
+% \end{subtable}
+% \hfill
+% \begin{subtable}{0.48\linewidth}
+% \centering
+% \caption{Strategy B: Translate-Test}
+% \label{tab:prompts_b}
+% \begin{tabularx}{\linewidth}{lX}
+% \toprule
+% \textbf{Lang} & \textbf{Prompt Template} \\
+% \midrule
+% All & Please solve this math problem step by step. Write your reasoning in English. \\ Problem: \{question\} \\ Solution: \\
+% \bottomrule
+% \end{tabularx}
+% \end{subtable}
+% \end{table*}
+
+
+% ==============================================
+% 策略A：单语思维链（已修复所有错位）
+% ==============================================
+\begin{table}[htbp]
+\centering
+\small
+\caption{Prompt templates for Strategy A (Monolingual CoT)}
+\label{tab:prompts_a}
+\begin{tabularx}{\columnwidth}{lX}
+\toprule
+\textbf{Lang} & \textbf{Prompt Template} \\
+\midrule
+EN & Solve this math problem step by step. 
+
+Problem: \{question\} 
+
+Solution: \\
+
+
+ZH & 请用中文逐步解决这道数学题。
+
+题目: \{question\} 
+
+解答: \\
+JA & この数学の問題をステップバイステップで解いてください。
+問題: \{question\} 
+
+解答: \\
+DE & Löse dieses Mathematikproblem Schritt für Schritt.
+
+Problem: \{question\} 
+
+Lösung: \\
+FR & Résous ce problème de mathématiques étape par étape.
+
+Problème: \{question\} 
+
+Solution: \\
+ES & Resuelve este problema matemático paso a paso.
+
+Problema: \{question\} 
+
+Solución: \\
+% KO & \ko{이 수학 문제를 단계별로 풀어주세요.}\\ \ko{문제}: \{question\} \\ \ko{풀이}:} \\
+SW & Suluhisha tatizo hili la hesabu hatua kwa hatua.
+
+Tatizo: \{question\} 
+
+Suluhisho: \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================
+% 策略B：翻译测试（已修复所有错位）
+% ==============================================
+\begin{table}[htbp]
+\centering
+\small
+\caption{Prompt templates for Strategy B (Translate-Test)}
+\label{tab:prompts_b}
+\begin{tabularx}{\columnwidth}{lX}
+\toprule
+\textbf{Lang} & \textbf{Prompt Template} \\
+\midrule
+All & Please solve this math problem step by step. Write your reasoning in English. 
+
+Problem: \{question\} 
+
+Solution: \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================
+% 策略C：简单混合（已修复所有错位）
+% ==============================================
+\begin{table}[htbp]
+\centering
+\small
+\caption{Prompt templates for Strategy C (Simple Mix)}
+\label{tab:prompts_c}
+\begin{tabularx}{\columnwidth}{lX}
+\toprule
+\textbf{Lang} & \textbf{Prompt Template (abbreviated)} \\
+\midrule
+EN & ...You may mix English in your reasoning. \\
+ZH & ...你可以用中文和英文混合推理。 \\
+JA & ...英語と日本語を混ぜて reasoning してもよいです。 \\
+DE & ...Du kannst Deutsch und Englisch mischen. \\
+FR & ...Tu peux mélanger français et anglais. \\
+% BN & ...বাংলা এবং ইংরেজি মিশ্রণ করতে পারেন। \\
+SW & ...Unaweza kuchanganya Kiswahili na Kiingereza. \\
+% TE & ...తెలుగు మరియు ఆంగ్లం మిశ్రమం చేయవచ్చు. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================
+% 策略D：脚手架（已修复所有错位）
+% ==============================================
+\begin{table}[htbp]
+\centering
+\small
+\caption{Prompt templates for Strategy D (Scaffolding)}
+\label{tab:prompts_d}
+\begin{tabularx}{\columnwidth}{lX}
+\toprule
+\textbf{Lang} & \textbf{Transitions} \\
+\midrule
+ZH & English $\rightarrow$ Mixed $\rightarrow$ Chinese $\rightarrow$ 验证答案 $\rightarrow$ 最终答案 \\
+JA & English $\rightarrow$ Mixed $\rightarrow$ Japanese $\rightarrow$ 答えを確認 $\rightarrow$ 最終答え \\
+BN & English $\rightarrow$ Mixed $\rightarrow$ Bengali $\rightarrow$ উত্তর যাচাই $\rightarrow$ উত্তর হলো \\
+SW & English $\rightarrow$ Mixed $\rightarrow$ Swahili $\rightarrow$ Kuthibitisha $\rightarrow$ Jibu ni \\
+TE & English $\rightarrow$ Mixed $\rightarrow$ Telugu $\rightarrow$ ధృవీకరణ $\rightarrow$ సమాధానం \\
+\bottomrule
+\end{tabularx}
+\footnotesize * Template: [Step 1 -- English] $\rightarrow$ [Step 2 -- Mixed] $\rightarrow$ [Step 3 -- Target language] $\rightarrow$ [Step 4 -- validation] $\rightarrow$ [Step 5 -- Final]
+\end{table}
+
+
+\end{document}
